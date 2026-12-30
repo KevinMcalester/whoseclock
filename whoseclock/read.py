@@ -9,14 +9,14 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-ISO = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:\s?(?:Z|[+-]\d\d:?\d\d))?")
-APACHE = re.compile(r"\[(\d\d/[A-Z][a-z]{2}/\d{4}:\d\d:\d\d:\d\d [+-]\d{4})\]")
-BSD = re.compile(r"^(?:<\d{1,3}>)?([A-Z][a-z]{2}) +(\d{1,2}) (\d\d):(\d\d):(\d\d)")
-EPOCH = re.compile(r"^\s*(1\d{9}(?:\.\d+)?|1\d{12})\b")
+ISO = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:\s?(?:Z|[+-]\d\d:?\d\d))?", re.A)
+APACHE = re.compile(r"\[(\d\d/[A-Z][a-z]{2}/\d{4}:\d\d:\d\d:\d\d [+-]\d{4})\]", re.A)
+BSD = re.compile(r"^(?:<\d{1,3}>)?([A-Z][a-z]{2}) +(\d{1,2}) (\d\d):(\d\d):(\d\d)", re.A)
+EPOCH = re.compile(r"^\s*(1\d{9}(?:\.\d+)?|1\d{12})\b", re.A)
 MONTHS = {m: i for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), 1)}
 TIME_KEYS = ("timestamp", "@timestamp", "time", "ts", "datetime", "date", "timecreated", "eventtime")
 WORD = re.compile(r"[A-Za-z0-9_@\\./:-]+")
-IPV4 = re.compile(r"(?<![\d.])((?:\d{1,3}\.){3}\d{1,3})(?::(\d{1,5}))?(?![\d.])")
+IPV4 = re.compile(r"(?<![\d.])((?:\d{1,3}\.){3}\d{1,3})(?::(\d{1,5}))?(?![\d.])", re.A)
 MAX_WORDS = 60
 
 
@@ -89,20 +89,23 @@ def read(path: str, name: str | None = None, tz: timezone = timezone.utc, year: 
     source = name or os.path.basename(path)
     with open(path, encoding="utf-8-sig", errors="replace", newline="") as f:
         text = f.read()
-    lines = text.splitlines()
+    lines = text.replace("\r\n", "\n").split("\n")
     events, skipped = [], 0
-    header = lines[0].lower() if lines else ""
-    if path.lower().endswith(".csv") and any(k in re.split(r"[,;\t]", header.replace('"', "")) for k in TIME_KEYS):
-        reader = csv.DictReader(io.StringIO(text))
-        key = next(k for k in reader.fieldnames if k.lower() in TIME_KEYS)
-        for row in reader:
-            t = _value_time(row.get(key), tz)
-            if t is None:
-                skipped += 1
-                continue
-            rest = " ".join(str(v) for k, v in row.items() if k != key and v)
-            events.append(Event(t, words_of(rest), source, reader.line_num, rest))
-        return sorted(events, key=lambda e: e.t), skipped
+    if path.lower().endswith(".csv"):
+        reader = csv.reader(io.StringIO(text))
+        header = [h.strip().lower() for h in next(reader, [])]
+        col = next((i for i, h in enumerate(header) if h in TIME_KEYS), None)
+        if col is not None:
+            for row in reader:
+                if not row:
+                    continue
+                t = _value_time(row[col], tz) if col < len(row) else None
+                if t is None:
+                    skipped += 1
+                    continue
+                rest = " ".join(v for i, v in enumerate(row) if i != col and v)
+                events.append(Event(t, words_of(rest), source, reader.line_num, rest))
+            return sorted(events, key=lambda e: e.t), skipped
 
     base = year or datetime.fromtimestamp(os.path.getmtime(path), timezone.utc).year
     last = None
@@ -118,12 +121,12 @@ def read(path: str, name: str | None = None, tz: timezone = timezone.utc, year: 
                 parts: list[str] = []
                 _flat(o, parts)
                 body = " ".join(parts)
-            except ValueError:
+            except (ValueError, RecursionError):
                 pass
         if t is None:
             if m := APACHE.search(line):
                 t = datetime.strptime(m.group(1), "%d/%b/%Y:%H:%M:%S %z").timestamp()
-                body = line.replace(m.group(), " ")
+                body = line.replace(m.group(), " ", 1)
             elif m := ISO.search(line):
                 t = parse_iso(m.group(), tz)
                 body = line.replace(m.group(), " ", 1)

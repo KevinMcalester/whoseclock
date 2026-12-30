@@ -7,9 +7,11 @@ import unittest
 
 sys.path[:0] = [os.path.dirname(__file__), os.path.dirname(os.path.dirname(__file__))]
 from whoseclock.cli import main
+from whoseclock.evidence import own
 from whoseclock.match import compare
-from whoseclock.read import read
+from whoseclock.read import Event, read, words_of
 from whoseclock.solve import Clocks
+import planted
 from world import T0, world
 
 
@@ -122,6 +124,125 @@ class Whose(unittest.TestCase):
         self.assertLess(abs(y.t - t), 60)
         if abs(y.t - t) < 1:
             self.assertEqual(c.order(x, y)[0], 0)
+
+
+def put(log, events, clock=0.0):
+    """Add (time, text) lines to a log and number all lines in the order they were written."""
+    out = [Event(e.t, e.words, e.source, 0, e.raw) for e in log] + [
+        Event(round(t + clock), words_of(x), log[0].source, 0, x) for t, x in events]
+    out.sort(key=lambda e: e.t)
+    for n, e in enumerate(out, 1):
+        e.line = n
+    return out
+
+
+class Evidence(unittest.TestCase):
+    """What the logs themselves give away, even when there are only two."""
+
+    def test_the_time_service_tells_on_its_own_clock(self):
+        for says in ("chronyd[7]: System clock wrong by -300.012345 seconds", "chronyd[7]: System clock was stepped by 300.0 seconds",
+                     "ntpd[9]: time reset -300.10 s", "ntpdate[3]: step time server 192.0.2.1 offset -299.9 sec"):
+            logs, _ = world(21, clocks=(0, lambda t: 300 if t < T0 + 4 * 3600 else 0))
+            logs["dev1"] = put(logs["dev1"], [(T0 + 4 * 3600 + 1, says)])
+            c = Clocks(logs)
+            self.assertEqual(c.reference, "dev0")
+            (_, size, why), = c.changes()
+            self.assertAlmostEqual(size, 300, delta=1)
+            self.assertEqual({w[0] for w in why}, {"dev1"}, says)
+
+    def test_entries_planted_with_the_clock_set_back(self):
+        for fakes in (1, 5, 12):
+            logs, bad = planted.logs(3, "clock set back, entries added, clock restored", fakes)
+            self.assertEqual(planted.noticed(Clocks(logs), bad), (True, 0), f"{fakes} entries")
+        logs, bad = planted.logs(3, "nothing", 0)
+        self.assertEqual(planted.noticed(Clocks(logs), bad), (False, 0))
+
+    def test_times_that_go_back_show_who_changed(self):
+        logs, _ = world(22, clocks=(0, lambda t: 900 if t < T0 + 4 * 3600 else 0))
+        true = {e.raw: e for e in logs["dev1"]}
+        by_line = sorted(true.values(), key=lambda e: e.line)     # world() numbers lines in the order they were written
+        self.assertEqual(len(own(by_line).steps), 1)
+        (_, size, why), = Clocks(logs).changes()
+        self.assertAlmostEqual(size, 900, delta=1)
+        self.assertEqual([(w[0], w[2]) for w in why], [("dev1", "back")])
+
+    def test_an_ordinary_log_gives_nothing_away(self):
+        for seed in range(6):
+            for log in world(seed, late=4.0)[0].values():
+                o = own(log)
+                self.assertEqual((o.steps, o.strays, o.corrected, o.follows), ([], [], [], ""))
+
+    def test_one_line_out_of_place(self):
+        logs, _ = world(23)
+        log = logs["dev0"]
+        for away in (-1800, 1800):
+            moved = [Event(e.t + (away if e.line == 200 else 0), e.words, e.source, e.line, e.raw) for e in log]
+            o = own(moved)
+            self.assertEqual([l for l, _ in o.strays], [200])
+            self.assertAlmostEqual(o.strays[0][1], away, delta=200)
+            self.assertEqual(o.steps, [])
+
+    def test_a_changed_time_does_not_fit_the_other_log(self):
+        logs, _ = world(24, clocks=(0, 60))
+        t = T0 + 3 * 3600
+        logs["dev0"] = put(logs["dev0"], [(t, "door opened badge-77341 ticket-90210")])
+        logs["dev1"] = put(logs["dev1"], [(t + 3600, "alarm off badge-77341 ticket-90210")], 60)
+        (x, y, words, gap), = Clocks(logs).odd
+        self.assertEqual(words, ["badge-77341", "ticket-90210"])
+        self.assertAlmostEqual(gap, 3600, delta=3)
+
+    def test_same_time_server_is_one_vote(self):
+        logs, _ = world(6, clocks=(0, 0, 240))
+        self.assertEqual(Clocks(logs).agreeing, ["dev0", "dev1"])
+        for n in ("dev0", "dev1"):
+            logs[n] = put(logs[n], [(T0 + 5, "chronyd[1]: Selected source 192.0.2.9 (ntp.example)")])
+        self.assertEqual(Clocks(logs).agreeing, [])
+
+    def test_a_late_kind_of_line_is_found(self):
+        logs, _ = world(25, clocks=(0, 100), rate=120)
+        r = __import__("random").Random(5)
+        a, b = [], []
+        for n in range(60):
+            t, k = T0 + 300 + n * 430 + r.random() * 60, r.randrange(20000, 60000)
+            a.append((t, f"dev0 saw {k}"))
+            b.append((t + 20, f"summary finished {k}"))
+        logs["dev0"], logs["dev1"] = put(logs["dev0"], a), put(logs["dev1"], b, 100)
+        c = Clocks(logs)
+        seg, = c.links["dev0", "dev1"].segments
+        self.assertAlmostEqual(seg.offset, 100, delta=1)
+        (_, kind, shift, _, who), = seg.late
+        self.assertEqual((who, "summary" in kind), ("b", True))
+        self.assertAlmostEqual(shift, 20, delta=1.5)
+        late = next(e for e in logs["dev1"] if "summary" in e.raw)
+        self.assertAlmostEqual(c.lateness(late), 20, delta=1.5)
+        self.assertEqual(c.lateness(next(e for e in logs["dev1"] if "saw" in e.raw)), 0)
+
+    def test_writing_everything_twice_is_not_a_rival(self):
+        r, a, b = __import__("random").Random(8), [], []
+        for n in range(400):
+            t, k = T0 + r.random() * 6 * 3600, r.randrange(1024, 65535)
+            a.append((t, f"open 10.0.0.{n % 40}:{k}"))
+            b += [(t, f"new 10.0.0.{n % 40}:{k}"), (t + 60, f"closed 10.0.0.{n % 40}:{k}")]
+        one = Event(T0, words_of("start"), "dev0", 1, "start")
+        two = Event(T0, words_of("start"), "dev1", 1, "start")
+        res = compare(put([one], a), put([two], b, 500))
+        self.assertEqual(res.status, "ok", res.reason)
+        self.assertAlmostEqual(res.segments[0].offset, 500, delta=1)
+
+    def test_a_lonely_log_joins_all_the_others_together(self):
+        logs, truth = world(26, clocks=(0, 40, -90))
+        r, lonely = __import__("random").Random(4), []
+        # four lines in common with each of the three logs: too few for any one of them alone
+        for n, name in enumerate(sorted(logs)):
+            extra = [(T0 + 1500 + 7000 * k + 2200 * n + r.random() * 60, f"visit guest-{r.randrange(10**6, 10**7)}") for k in range(4)]
+            logs[name] = put(logs[name], extra, (0, 40, -90)[n])
+            lonely += extra
+        base = Event(T0 + 333, words_of("boot"), "gate", 1, "boot")
+        logs["gate"] = put([base], lonely, 333)
+        c = Clocks(logs)
+        self.assertFalse(any(r.status == "ok" for k, r in c.results.items() if "gate" in k))
+        self.assertEqual(list(c.joined), ["gate"])
+        self.assertAlmostEqual(c.joined["gate"].segments[0].offset, 333 - (0, 40, -90)[sorted(logs)[:3].index(c.reference)], delta=1.5)
 
 
 class Reading(unittest.TestCase):

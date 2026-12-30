@@ -3,9 +3,9 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
-  tests:
+  python:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     strategy:
       matrix:
         python: ["3.11", "3.13"]
@@ -15,3 +15,18 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python tests/test_whoseclock.py
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: rustup update stable && rustup default stable
+      - run: cargo build --release --locked
+        working-directory: rust
+      - name: both versions must say exactly the same
+        run: python tests/same.py rust/target/release/whoseclock 60
+      - name: damaged files must not crash it
+        run: python tests/broken.py rust/target/release/whoseclock 20

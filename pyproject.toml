@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "whoseclock"
-version = "0.1.0"
+version = "0.2.0"
 description = "Find out whose clock is wrong, from the logs alone"
 readme = "README.md"
 requires-python = ">=3.11"

@@ -1,0 +1,11 @@
+[package]
+name = "whoseclock"
+version = "0.2.0"
+edition = "2024"
+description = "Find out whose clock is wrong, from the logs alone"
+license = "MIT"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"

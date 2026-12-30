@@ -48,6 +48,13 @@ def describe(result, out):
         print(f"    {s.moments} separate moments agree; the next best explanation has {s.rival}.", file=out)
         for ea, eb, w in s.examples[:2]:
             print(f"    e.g. {ea.source} line {ea.line} {when(ea.t)[11:]}  =  {eb.source} line {eb.line} {when(eb.t)[11:]}  ({w})", file=out)
+        for ka, kb, shift, m, late in s.late:
+            if late:
+                who, kind = (result.a, ka) if late == "a" else (result.b, kb)
+                print(f"    {who} writes its \"{kind}\" lines about {amount(shift)} late ({m} moments). Allowed for.", file=out)
+            else:
+                print(f"    \"{ka}\" and \"{kb}\" lines sit {amount(shift)} away from the rest every time ({m} moments): one log "
+                      "writes late, and it is not clear which. Added to the uncertainty.", file=out)
     if any(abs(b.at((a.end + b.start) / 2) - a.at((a.end + b.start) / 2)) > WINDOW
            for a, b in zip(result.segments, result.segments[1:])):
         print("  The difference changed part way: one of these two clocks was changed while logging.", file=out)
@@ -63,12 +70,49 @@ def summary(c: Clocks, out):
     elif c.agreeing:
         print(f"  {', '.join(c.agreeing)} agree with each other, so they are probably right.", file=out)
         print("  That is a vote, not proof: clocks can agree and all be wrong.", file=out)
-    else:
+    elif not any(c.own[n].corrected for n in c.names):
         print("  The logs cannot say. They only show how far apart the clocks are.", file=out)
         print("  If you know one clock was right, name it with --trust.", file=out)
     for n in c.names:
+        for line, size, t in c.own[n].corrected[:3]:
+            print(f"  {n} was wrong: at line {line} ({when(t)}) its own time service corrected it by {amount(size)}.", file=out)
+    for (a, b), size, why in c.changes():
+        names = {n for n, _, _ in why}
+        if len(names) == 1:
+            n, line, how = why[0]
+            if how == "back":
+                print(f"  {n} is the one that changed by {amount(size)} (not {b if n == a else a}): its own times go back at line {line}.", file=out)
+        elif not names:
+            print(f"  {a} or {b} changed by {amount(size)}, and neither log shows which.", file=out)
+    follow = {}
+    for n in c.names:
+        if c.own[n].follows:
+            follow.setdefault(c.own[n].follows, []).append(n)
+    for server, names in follow.items():
+        if len(names) > 1:
+            print(f"  {', '.join(names)} all follow the time server {server}, so together they count as one vote.", file=out)
+    for n, r in c.joined.items():
+        s = r.segments[0]
+        print(f"  {n} matched no single log well enough, but it does match the others together: "
+              f"{s.offset:+.1f} s against {c.reference} ({s.moments} moments).", file=out)
+    for n in c.names:
         if n not in c.paths:
             print(f"  {n}: could not be placed. Do not compare its times with the others.", file=out)
+
+
+def signs(c: Clocks, out):
+    """Lines that do not fit. That can be a late write, a merged file or an edit: worth a look, not proof."""
+    rows = []
+    for n in c.names:
+        for line, away in c.own[n].strays[:5]:
+            rows.append(f"{n} line {line} is dated {amount(away)} {'later' if away > 0 else 'earlier'} than the lines around it.")
+    for x, y, words, gap in c.odd[:5]:
+        rows.append(f"{x.source} line {x.line} and {y.source} line {y.line} share {', '.join(words[:3])}, found nowhere else, "
+                    f"but are {amount(gap)} apart after correction.")
+    if rows:
+        print("\nLines worth a look (late, merged from elsewhere, or changed by someone; this is not proof):", file=out)
+        for r in rows:
+            print("  " + r, file=out)
 
 
 def parse_place(text, logs):
@@ -91,6 +135,8 @@ def main(argv=None) -> int:
     ap.add_argument("--json", metavar="FILE.json", help="write the findings for other programs")
     ap.add_argument("--delay", type=float, default=DELAY, metavar="SECONDS",
                     help="how late a log may write something down (default %(default)s)")
+    ap.add_argument("--late", action="append", default=[], metavar="NAME=SECONDS",
+                    help="you know this log always writes things down this much late")
     ap.add_argument("--tz", type=float, default=0.0, metavar="HOURS", help="time zone of lines that do not say one (default UTC)")
     ap.add_argument("--year", type=int, help="year for logs that do not say one (default: from the file date)")
     ap.add_argument("--version", action="version", version=__version__)
@@ -113,6 +159,16 @@ def main(argv=None) -> int:
         ev = logs[name]
         span = f", {when(ev[0].t)} to {when(ev[-1].t)}" if ev else ""
         print(f"{name}: {len(ev)} lines{span}" + (f" ({skipped} lines without a readable time)" if skipped else ""), file=out)
+    for item in a.late:
+        name, _, sec = item.rpartition("=")
+        try:
+            sec = float(sec)
+        except ValueError:
+            name = ""
+        if name not in logs:
+            ap.error("--late needs NAME=SECONDS with the name of one of the logs")
+        for e in logs[name]:
+            e.t -= sec
     try:
         c = Clocks(logs, a.trust, a.delay)
     except ValueError as e:
@@ -120,6 +176,7 @@ def main(argv=None) -> int:
     for r in c.results.values():
         describe(r, out)
     summary(c, out)
+    signs(c, out)
 
     if a.first:
         x, y = (parse_place(p, logs) for p in a.first)
@@ -145,10 +202,18 @@ def main(argv=None) -> int:
     if a.json:
         doc = {"reference": c.reference, "trusted_by_user": bool(c.trust), "agreeing": c.agreeing,
                "contradictions": sorted(map(list, c.conflicts)), "unplaced": [n for n in c.names if n not in c.paths],
+               "own_evidence": {n: {"corrected_by_time_service": [[l, round(x, 3)] for l, x, _ in o.corrected],
+                                    "set_back": [[l, round(x, 3)] for l, x, *_ in o.steps],
+                                    "out_of_place": [[l, round(x, 3)] for l, x in o.strays], "time_server": o.follows}
+                                for n, o in c.own.items()},
+               "changes": [{"a": p[0], "b": p[1], "seconds": round(x, 3), "seen_in": [list(w) for w in why]} for p, x, why in c.changes()],
+               "odd_pairs": [{"a": x.source, "a_line": x.line, "b": y.source, "b_line": y.line, "seconds": round(g, 3)}
+                             for x, y, _, g in c.odd],
                "pairs": [{"a": r.a, "b": r.b, "status": r.status, "reason": r.reason, "segments": [
                    {"b_minus_a_s": round(s.offset, 3), "drift_s_per_day": round(s.drift * 86400, 3), "from_utc": when(s.start),
-                    "to_utc": when(s.end), "spread_s": round(s.spread, 3), "moments": s.moments, "next_best": s.rival}
-                   for s in r.segments]} for r in c.results.values()]}
+                    "to_utc": when(s.end), "spread_s": round(s.spread, 3), "moments": s.moments, "next_best": s.rival,
+                    "late_kinds": [[ka, kb, round(x, 3), m, w] for ka, kb, x, m, w in s.late]}
+                   for s in r.segments]} for r in [*c.results.values(), *c.joined.values()]]}
         with open(a.json, "w", encoding="utf-8") as f:
             json.dump(doc, f, indent=2)
         print(f"\nWrote {a.json}.", file=out)
