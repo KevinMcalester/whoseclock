@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 
 sys.path[:0] = [os.path.dirname(__file__), os.path.dirname(os.path.dirname(__file__))]
 from whoseclock.cli import main
+import planted
 from world import T0, world
 
 
@@ -48,6 +49,10 @@ def case(job):
     clocks = [(lambda t, o=o, k=k: o + (jump if k == 1 and t > T0 + 7200 else 0) + (ppm * 1e-6 * (t - T0) if k == 0 else 0)) for k, o in enumerate(offs)]
     logs, _ = world(seed, hours=r.choice((3, 5, 12)), clocks=clocks, rate=r.choice((0, 5, 30, 60)), seen=r.choice((0.4, 0.8)),
                     late=r.choice((0.5, 3)), noise=r.choice((5, 40)), beat=r.choice((0, 0, 60, 300)), pool=r.choice((4, 40)))
+    if r.random() < 0.4:
+        way = r.choice(("entries typed in at the right place", "real entries copied to another time", "clock set back, entries added, clock restored"))
+        made, _ = planted.logs(seed, way, r.choice((1, 3, 8, 15)), r.choice((0.8, 0.95, 0.99)))
+        n, logs = 2, {"dev0": made["workstation"], "dev1": made["gateway"]}
     with tempfile.TemporaryDirectory() as d:
         args = []
         for name, events in logs.items():

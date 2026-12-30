@@ -151,11 +151,17 @@ class Evidence(unittest.TestCase):
             self.assertEqual({w[0] for w in why}, {"dev1"}, says)
 
     def test_entries_planted_with_the_clock_set_back(self):
+        logs, bad = planted.logs(3, "nothing", 0)
+        found, chance = planted.noticed(Clocks(logs), bad)      # here one address and port came up twice by chance
+        self.assertEqual((found, chance), (False, 1))
         for fakes in (1, 5, 12):
             logs, bad = planted.logs(3, "clock set back, entries added, clock restored", fakes)
-            self.assertEqual(planted.noticed(Clocks(logs), bad), (True, 0), f"{fakes} entries")
-        logs, bad = planted.logs(3, "nothing", 0)
-        self.assertEqual(planted.noticed(Clocks(logs), bad), (False, 0))
+            self.assertEqual(planted.noticed(Clocks(logs), bad), (True, chance), f"{fakes} entries")
+
+    def test_entries_nobody_else_saw(self):
+        for way, fakes in (("entries typed in at the right place", 8), ("real entries copied to another time", 1)):
+            logs, bad = planted.logs(4, way, fakes, 0.99)
+            self.assertEqual(planted.noticed(Clocks(logs), bad), (True, 0), way)
 
     def test_times_that_go_back_show_who_changed(self):
         logs, _ = world(22, clocks=(0, lambda t: 900 if t < T0 + 4 * 3600 else 0))
@@ -187,7 +193,7 @@ class Evidence(unittest.TestCase):
         t = T0 + 3 * 3600
         logs["dev0"] = put(logs["dev0"], [(t, "door opened badge-77341 ticket-90210")])
         logs["dev1"] = put(logs["dev1"], [(t + 3600, "alarm off badge-77341 ticket-90210")], 60)
-        (x, y, words, gap), = Clocks(logs).odd
+        (x, y, words, gap, _), = Clocks(logs).odd
         self.assertEqual(words, ["badge-77341", "ticket-90210"])
         self.assertAlmostEqual(gap, 3600, delta=3)
 

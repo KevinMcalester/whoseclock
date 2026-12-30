@@ -3,6 +3,7 @@ mod evidence;
 mod matching;
 mod read;
 mod solve;
+mod witness;
 
 use matching::{Compared, WINDOW};
 use read::{Event, Log, Options};
@@ -201,8 +202,12 @@ fn summary(c: &Clocks, trusted: bool, out: &mut String) {
         }
     }
     for x in c.odd.iter().take(5) {
-        rows.push(format!("{} line {} and {} line {} share {}, found nowhere else, but are {} apart after correction.",
-            name(x.a.0), x.a.1.line, name(x.b.0), x.b.1.line, x.words[..x.words.len().min(3)].join(", "), amount(x.gap)));
+        rows.push(format!("{} line {} and {} line {} share {}, {}, but are {} apart after correction.",
+            name(x.a.0), x.a.1.line, name(x.b.0), x.b.1.line, x.words[..x.words.len().min(3)].join(", "), if x.strong { "found nowhere else" } else { "and have no partner at their own time" }, amount(x.gap)));
+    }
+    for r in c.unseen.iter().take(5) {
+        rows.push(format!("{} has {} \"{}\" lines close together (line {} to {}) that {} never saw, while it saw {} of all {}.",
+            name(r.log), r.lines.len(), r.kind, r.lines[0], r.lines[r.lines.len() - 1], name(r.by), r.seen, r.total));
     }
     if !rows.is_empty() {
         out.push_str("\nLines worth a look (late, merged from elsewhere, or changed by someone; this is not proof):\n");
@@ -250,9 +255,11 @@ fn findings(c: &Clocks, trusted: bool) -> String {
             "{{\"b_minus_a_s\": {}, \"drift_s_per_day\": {}, \"from_utc\": \"{}\", \"to_utc\": \"{}\", \"spread_s\": {}, \"moments\": {}, \"next_best\": {}, \"late_kinds\": {}}}",
             num(s.offset), num(s.drift * 86_400.0), when(s.start), when(s.end), num(s.spread), s.moments, s.rival,
             list(s.late.iter().map(|l| format!("[{}, {}, {}, {}, {}]", text(&l.a), text(&l.b), num(l.shift), l.moments, text(l.who)))))))));
-    format!("{{\n  \"reference\": {},\n  \"trusted_by_user\": {trusted},\n  \"agreeing\": {},\n  \"contradictions\": {},\n  \"unplaced\": {},\n  \"own_evidence\": {{{}}},\n  \"changes\": {},\n  \"odd_pairs\": {},\n  \"pairs\": {}\n}}\n",
+    let unseen = c.unseen.iter().map(|r| format!("{{\"log\": {}, \"by\": {}, \"kind\": {}, \"lines\": {}, \"of\": {}, \"seen\": {}}}", name(r.log), name(r.by), text(&r.kind),
+        list(r.lines.iter().map(u32::to_string)), r.total, r.seen));
+    format!("{{\n  \"reference\": {},\n  \"trusted_by_user\": {trusted},\n  \"agreeing\": {},\n  \"contradictions\": {},\n  \"unplaced\": {},\n  \"own_evidence\": {{{}}},\n  \"changes\": {},\n  \"odd_pairs\": {},\n  \"unseen\": {},\n  \"pairs\": {}\n}}\n",
         name(c.reference), list(c.agreeing.iter().map(|&n| name(n))), list(conflicts.iter().map(|p| format!("[{}, {}]", text(p.0), text(p.1)))),
-        list((0..c.logs.len()).filter(|n| !c.paths.contains_key(n)).map(name)), own.join(", "), list(changes), list(odd), list(pairs))
+        list((0..c.logs.len()).filter(|n| !c.paths.contains_key(n)).map(name)), own.join(", "), list(changes), list(odd), list(unseen), list(pairs))
 }
 
 fn timeline(c: &Clocks, path: &str, threads: usize) -> std::io::Result<()> {

@@ -3,7 +3,7 @@ adds entries that blame somebody else, and puts the clock back. What does whosec
 
     python tests/planted.py [tries]
 
-Everything here is made up. The last ways leave no trace in the clock, and are here to show what is NOT noticed."""
+Everything here is made up. Not every way can be noticed: a single false line looks just like one that the other log missed."""
 import os
 import random
 import sys
@@ -15,16 +15,16 @@ from whoseclock.solve import Clocks
 T0 = 1_780_000_000
 
 
-def logs(seed, way, fakes):
+def logs(seed, way, fakes, seen=0.8):
     r = random.Random(seed)
     own, gate = [], []                       # (time written, text, planted?) in the order written
     t = T0
     while t < T0 + 2 * 86400:
         t += r.expovariate(1 / 240)
         ip, port = f"198.51.100.{r.randint(2, 60)}", r.randint(20000, 60000)
-        if r.random() < 0.8:
+        if r.random() < seen:
             own.append((t + r.uniform(0, 1), f"sshd accepted login from {ip} port {port}", False))
-        if r.random() < 0.8:
+        if r.random() < seen:
             gate.append((t + r.uniform(0, 1), f"gateway passed {ip}:{port} to workstation", False))
         if r.random() < 0.5:
             own.append((t + r.uniform(1, 2), f"job {r.randint(100000, 999999)} started", False))
@@ -50,18 +50,20 @@ def logs(seed, way, fakes):
         own.sort(key=lambda x: x[0])
     elif way == "entries typed in at the right place":
         own = sorted(own + bad, key=lambda x: x[0])
-    make = lambda rows: sorted((Event(int(t), words_of(s), "", n, s) for n, (t, s, _) in enumerate(rows, 1)), key=lambda e: e.t)
-    return {"workstation": make(own), "gateway": make(gate)}, {n for n, x in enumerate(own, 1) if x[2]} or ({at + 1} if "left" in way else set())
+    make = lambda rows, name: sorted((Event(int(t), words_of(s), name, n, s) for n, (t, s, _) in enumerate(rows, 1)), key=lambda e: e.t)
+    return {"workstation": make(own, "workstation"), "gateway": make(gate, "gateway")}, {n for n, x in enumerate(own, 1) if x[2]} or ({at + 1} if "left" in way else set())
 
 
 def noticed(c, bad):
     o = c.own["workstation"]
     lines = {s[0] for s in o.steps} | {n for n, _ in o.strays}
-    lines |= {(x if s == "workstation" else y).line for (s, x), (_, y), _, _ in c.odd}
+    lines |= {(x if x.source == "workstation" else y).line for x, y, *_ in c.odd}
+    lines |= {x for n, _, _, row, _, _ in c.unseen if n == "workstation" for x in row}
     return bool(lines & bad), len(lines - bad)
 
 
 def one(job):
+    """One try: (seed, way, fake entries, how much each log writes down)."""
     a, bad = logs(*job)
     return noticed(Clocks(a), bad)
 
@@ -69,10 +71,11 @@ def one(job):
 if __name__ == "__main__":
     n = int(sys.argv[1]) if len(sys.argv) > 1 else 20
     from concurrent.futures import ProcessPoolExecutor
-    print("| What was done to the log | Fake entries | Noticed | Wrongly pointed at |\n|---|---|---|---|")
-    for way, sizes in (("nothing", (0,)), ("clock set back, entries added, clock restored", (1, 2, 3, 5, 7, 12, 40)), ("same, and the log ends there", (3, 12)),
-                       ("clock set back and left wrong", (0,)), ("real entries copied to another time", (1, 3)), ("entries typed in at the right place", (12,))):
-        for k in sizes:
-            with ProcessPoolExecutor(max(1, min(8, (os.cpu_count() or 2) - 2))) as ex:
-                got = list(ex.map(one, [(s, way, k) for s in range(n)]))
-            print(f"| {way} | {k or '-'} | {sum(g[0] for g in got)} of {n} | {sum(g[1] for g in got)} lines |", flush=True)
+    print("| What was done to the log | Each log catches | Fake entries | Noticed | Wrongly pointed at |\n|---|---|---|---|---|")
+    clock, typed, moved = "clock set back, entries added, clock restored", "entries typed in at the right place", "real entries copied to another time"
+    plan = [("nothing", 0.8, 0), ("nothing", 0.99, 0), *((clock, 0.8, k) for k in (1, 3, 7, 40)), ("same, and the log ends there", 0.8, 3), ("clock set back and left wrong", 0.8, 0),
+            *((typed, p, k) for p in (0.8, 0.99) for k in (1, 3, 5, 12)), *((moved, p, k) for p in (0.8, 0.99) for k in (1, 3))]
+    with ProcessPoolExecutor(max(1, min(8, (os.cpu_count() or 2) - 2))) as ex:
+        for way, seen, k in plan:
+            got = list(ex.map(one, [(s, way, k, seen) for s in range(n)]))
+            print(f"| {way} | {seen:.0%} | {k or '-'} | {sum(g[0] for g in got)} of {n} | {sum(g[1] for g in got)} lines |", flush=True)

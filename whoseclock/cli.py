@@ -106,9 +106,13 @@ def signs(c: Clocks, out):
     for n in c.names:
         for line, away in c.own[n].strays[:5]:
             rows.append(f"{n} line {line} is dated {amount(away)} {'later' if away > 0 else 'earlier'} than the lines around it.")
-    for x, y, words, gap in c.odd[:5]:
-        rows.append(f"{x.source} line {x.line} and {y.source} line {y.line} share {', '.join(words[:3])}, found nowhere else, "
+    for x, y, words, gap, strong in c.odd[:5]:
+        rows.append(f"{x.source} line {x.line} and {y.source} line {y.line} share {', '.join(words[:3])}, "
+                    f"{'found nowhere else, ' if strong else 'and have no partner at their own time, '}"
                     f"but are {amount(gap)} apart after correction.")
+    for n, other, kind, lines, total, with_one in c.unseen[:5]:
+        rows.append(f"{n} has {len(lines)} \"{kind}\" lines close together (line {lines[0]} to {lines[-1]}) that {other} never saw, "
+                    f"while it saw {with_one} of all {total}.")
     if rows:
         print("\nLines worth a look (late, merged from elsewhere, or changed by someone; this is not proof):", file=out)
         for r in rows:
@@ -201,6 +205,7 @@ def main(argv=None) -> int:
         print(f"\nWrote {a.timeline}. Rows marked placed=no sit at their own, unchecked time.", file=out)
     if a.json:
         doc = {"reference": c.reference, "trusted_by_user": bool(c.trust), "agreeing": c.agreeing,
+               "unseen": [{"log": n, "by": o, "kind": k, "lines": l, "of": t, "seen": s} for n, o, k, l, t, s in c.unseen],
                "contradictions": sorted(map(list, c.conflicts)), "unplaced": [n for n in c.names if n not in c.paths],
                "own_evidence": {n: {"corrected_by_time_service": [[l, round(x, 3)] for l, x, _ in o.corrected],
                                     "set_back": [[l, round(x, 3)] for l, x, *_ in o.steps],
@@ -208,7 +213,7 @@ def main(argv=None) -> int:
                                 for n, o in c.own.items()},
                "changes": [{"a": p[0], "b": p[1], "seconds": round(x, 3), "seen_in": [list(w) for w in why]} for p, x, why in c.changes()],
                "odd_pairs": [{"a": x.source, "a_line": x.line, "b": y.source, "b_line": y.line, "seconds": round(g, 3)}
-                             for x, y, _, g in c.odd],
+                             for x, y, _, g, _ in c.odd],
                "pairs": [{"a": r.a, "b": r.b, "status": r.status, "reason": r.reason, "segments": [
                    {"b_minus_a_s": round(s.offset, 3), "drift_s_per_day": round(s.drift * 86400, 3), "from_utc": when(s.start),
                     "to_utc": when(s.end), "spread_s": round(s.spread, 3), "moments": s.moments, "next_best": s.rival,

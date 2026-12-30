@@ -1,6 +1,6 @@
 [package]
 name = "whoseclock"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Find out whose clock is wrong, from the logs alone"
 license = "MIT"

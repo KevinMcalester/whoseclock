@@ -129,6 +129,51 @@ impl Index {
     }
 }
 
+/// For both logs: which lines have a line in the other one that mentions the same thing at the same moment.
+pub fn partners(a: &Index, b: &Index, ta: &[Option<f64>], tb: &[Option<f64>], slack: f64, threads: usize) -> (Vec<bool>, Vec<bool>) {
+    let numbers: Vec<usize> = (0..DRAWERS).collect();
+    let found = parallel(&numbers, threads, |&d| {
+        let (da, db) = (&a.drawers[d], &b.drawers[d]);
+        let (mut pa, mut pb) = (Vec::new(), Vec::new());
+        let (mut la, mut lb): (Vec<(f64, u32)>, Vec<(f64, u32)>) = (Vec::new(), Vec::new());
+        let place = |out: &mut Vec<(f64, u32)>, lines: &[u32], times: &[Option<f64>]| {
+            out.clear();
+            out.extend(lines.iter().filter_map(|&i| times[i as usize].map(|t| (t, i))));
+            out.sort_unstable_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+        };
+        walk(da, db, |i, j| {
+            let (x, y) = (&da.words[i], &db.words[j]);
+            // lines that cannot be placed do not count, so first see whether the rest are few enough
+            let placed = |w: &(u64, u32, u32), d: &Drawer, t: &[Option<f64>]| {
+                let l = &d.lines[w.1 as usize..(w.1 + w.2) as usize];
+                if x.2 as u64 * y.2 as u64 <= MAX_COMMON { 0 } else { l.iter().filter(|&&i| t[i as usize].is_some()).count() as u64 }
+            };
+            if placed(x, da, ta) * placed(y, db, tb) > MAX_COMMON {
+                return;
+            }
+            place(&mut la, &da.lines[x.1 as usize..(x.1 + x.2) as usize], ta);
+            place(&mut lb, &db.lines[y.1 as usize..(y.1 + y.2) as usize], tb);
+            let mut lo = 0;
+            for &(t, i) in &la {
+                while lo < lb.len() && lb[lo].0 < t - slack {
+                    lo += 1;
+                }
+                for &(_, j) in lb[lo..].iter().take_while(|p| p.0 <= t + slack) {
+                    pa.push(i);
+                    pb.push(j);
+                }
+            }
+        });
+        (pa, pb)
+    });
+    let (mut sa, mut sb) = (vec![false; ta.len()], vec![false; tb.len()]);
+    for (pa, pb) in &found {
+        pa.iter().for_each(|&i| sa[i as usize] = true);
+        pb.iter().for_each(|&j| sb[j as usize] = true);
+    }
+    (sa, sb)
+}
+
 /// Every word two drawers have in common, found by walking both sorted lists once.
 fn walk(a: &Drawer, b: &Drawer, mut each: impl FnMut(usize, usize)) {
     let (mut i, mut j) = (0, 0);
@@ -414,7 +459,7 @@ fn tallest(g: &[(f64, Pair)]) -> (usize, usize) {
 }
 
 /// Names kinds of lines by the plain words that many lines of a log share.
-struct Kinds<'a> {
+pub struct Kinds<'a> {
     events: &'a [Event],
     common: HashSet<u64, crate::Quick>,
     keys: Vec<u64>,
@@ -426,12 +471,15 @@ struct Kinds<'a> {
 const NEW: u32 = u32::MAX;
 
 impl<'a> Kinds<'a> {
-    fn new(events: &'a [Event], index: &'a Index) -> Self {
+    pub fn new(events: &'a [Event], index: &'a Index) -> Self {
         let many = 20.max(events.len() / 50) as u32;
         let common = index.drawers.iter().flat_map(|d| &d.words).filter(|w| w.2 >= many).map(|w| w.0).collect();
         Kinds { events, common, keys: vec![0; events.len()], of_line: vec![NEW; events.len()], by_key: HashMap::default(), names: Vec::new() }
     }
-    fn of(&mut self, line: u32) -> usize {
+    pub fn name(&self, kind: usize) -> &str {
+        &self.names[kind]
+    }
+    pub fn of(&mut self, line: u32) -> usize {
         let known = self.of_line[line as usize];
         if known != NEW {
             return known as usize;
@@ -455,7 +503,7 @@ impl<'a> Kinds<'a> {
         plain.fold(0u64, |k, w| k.wrapping_add((w.hash ^ (w.hash >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9))) | 1
     }
     /// Works out the keys of many lines at once, on all threads.
-    fn prepare(&mut self, mut lines: Vec<u32>, threads: usize) {
+    pub fn prepare(&mut self, mut lines: Vec<u32>, threads: usize) {
         lines.sort_unstable();
         lines.dedup();
         let pieces: Vec<&[u32]> = lines.chunks(2048).collect();

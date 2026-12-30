@@ -7,6 +7,7 @@ from itertools import combinations
 
 from .evidence import own
 from .match import Result, Segment, compare, _kind
+from .witness import partners, unseen, without_partner, words_by_line
 
 DELAY = 2.0     # seconds: the same happening may be written down this much later in one log than in another
 
@@ -39,6 +40,8 @@ class Clocks:
         self.reference = trust or (self.agreeing[0] if self.agreeing else self._most_linked())
         self.paths = self._paths()
         self.joined = self._join()
+        self.partner: dict[str, list[bool]] = {}
+        self.unseen = self._unseen()
         self.odd = self._odd()
 
     # --- moving a time from one clock to another
@@ -119,11 +122,42 @@ class Clocks:
             self.paths = self._paths()
         return joined
 
+    def _unseen(self) -> list:
+        """Rows of lines that another log should have written down as well, but did not."""
+        found = []
+        self.partner = {n: [False] * len(self.logs[n]) for n in self.names}
+        count = {n: Counter(w for e in self.logs[n] for w in e.words) for n in self.names}
+        for (a, b), r in self.links.items():
+            if b in self.joined:
+                continue
+            ea, eb = self.logs[a], self.logs[b]
+            ta = [e.t if self._step(a, b, e.t) else None for e in ea]
+            tb = [p[0] if (p := self._step(b, a, e.t)) else None for e in eb]
+            slack = max(self._error(s) + max((abs(x[2]) for x in s.late), default=0.0) for s in r.segments)
+            sa, sb = partners(words_by_line(ea, ta), words_by_line(eb, tb), ta, tb, slack)
+            for n, o, ev, t, u, seen in ((a, b, ea, ta, tb, sa), (b, a, eb, tb, ta, sb)):
+                self.partner[n] = [x or y for x, y in zip(self.partner[n], seen)]
+                for row in unseen(ev, t, u, seen, lambda e: _kind(e, count[n], len(ev))):
+                    found.append((n, o, *row))
+        out = []
+        for n, o, kind, lines, total, with_one in found:
+            left = [i for i in lines if not self.partner[n][i]]     # another log may have seen what this one did not
+            if 2 * len(left) > len(lines):
+                out.append((n, o, kind, sorted(self.logs[n][i].line for i in left), total, with_one))
+        return sorted(out, key=lambda f: (-len(f[3]), f[0], f[1], f[2], f[3]))
+
     def _odd(self) -> list:
-        """Pairs of lines that share several things found nowhere else, yet lie far apart after correction."""
-        once = {}
+        """Pairs of lines that share several things found nowhere else, yet lie far apart after correction.
+
+        If both are of kinds that usually have a partner, and neither has one, then one thing found nowhere else and one
+        other uncommon thing will do.
+        """
+        once, rare, alone = {}, {}, {}
         for n in self.names:
             count = Counter(w for e in self.logs[n] for w in e.words)
+            many = max(20, len(self.logs[n]) // 50)
+            rare[n] = {w for w, k in count.items() if k < many}
+            alone[n] = without_partner(self.logs[n], self.partner[n], lambda e: _kind(e, count, len(self.logs[n])))
             once[n] = {w: e for e in self.logs[n] for w in e.words if count[w] == 1}
         found = []
         for a, b in self.links:
@@ -134,11 +168,14 @@ class Clocks:
                 x, y = once[a][w], once[b][w]
                 pairs.setdefault((x.line, y.line), [x, y, []])[2].append(w)
             for x, y, words in pairs.values():
+                strong = len(words) >= 2
+                if not strong and x.line in alone[a] and y.line in alone[b]:
+                    words = [*words, *sorted(w for w in x.words & y.words if w in rare[a] and w in rare[b] and w not in words)]
                 if len(words) < 2:
                     continue
                 p, q = self.corrected(a, x.t), self.corrected(b, y.t)
                 if p and q and abs(p[0] - q[0]) > max(60.0, 10 * (p[1] + q[1])):
-                    found.append((x, y, sorted(words), q[0] - p[0]))
+                    found.append((x, y, sorted(words) if strong else words, q[0] - p[0], strong))
         return sorted(found, key=lambda f: (-abs(f[3]), f[0].source, f[0].line, f[1].line))
 
     def changes(self):

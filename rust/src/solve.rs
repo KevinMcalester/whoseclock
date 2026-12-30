@@ -1,7 +1,9 @@
 //! Puts every log on one clock, and is honest about which orderings that supports. Same rules as whoseclock/solve.py.
 use crate::evidence::{Own, own};
 use crate::matching::{Compared, Index, LateKind, Segment, compare, kind_of};
+use crate::matching::{Kinds, partners};
 use crate::parallel;
+use crate::witness::{Row, unseen, without_partner};
 use crate::read::{Event, Log};
 use std::sync::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -13,6 +15,7 @@ pub struct Odd {
     pub b: (usize, Event),
     pub words: Vec<String>,
     pub gap: f64,
+    pub strong: bool,
 }
 
 pub struct Change {
@@ -34,6 +37,8 @@ pub struct Clocks<'a> {
     pub paths: BTreeMap<usize, Vec<usize>>,
     pub joined: Vec<Compared>,
     pub odd: Vec<Odd>,
+    pub unseen: Vec<Row>,
+    partner: Vec<Vec<bool>>,
     late: Mutex<HashMap<usize, HashMap<String, f64>>>,
 }
 
@@ -58,7 +63,7 @@ impl<'a> Clocks<'a> {
         let links = results.iter().filter(|r| r.ok()).cloned().collect();
         let mut c = Clocks {
             logs, index, delay, results, links, conflicts: BTreeSet::new(), own, agreeing: Vec::new(), reference: 0,
-            paths: BTreeMap::new(), joined: Vec::new(), odd: Vec::new(), late: Mutex::default(),
+            paths: BTreeMap::new(), joined: Vec::new(), odd: Vec::new(), unseen: Vec::new(), partner: Vec::new(), late: Mutex::default(),
         };
         c.conflicts = c.find_conflicts();
         let bad = c.conflicts.clone();
@@ -67,7 +72,8 @@ impl<'a> Clocks<'a> {
         c.reference = trust.or(c.agreeing.first().copied()).unwrap_or_else(|| c.most_linked());
         c.paths = c.find_paths();
         c.join(threads);
-        c.odd = c.find_odd();
+        (c.unseen, c.partner) = c.find_unseen(threads);
+        c.odd = c.find_odd(threads);
         c
     }
 
@@ -190,21 +196,74 @@ impl<'a> Clocks<'a> {
         }
     }
 
-    fn find_odd(&self) -> Vec<Odd> {
+    /// Rows of lines that another log should have written down as well, but did not.
+    fn find_unseen(&self, threads: usize) -> (Vec<Row>, Vec<Vec<bool>>) {
+        let mut partner: Vec<Vec<bool>> = self.logs.iter().map(|l| vec![false; l.events.len()]).collect();
         let mut found = Vec::new();
+        let mut kinds: Vec<Option<Kinds>> = self.logs.iter().map(|_| None).collect();
+        for l in self.links.iter().filter(|l| !self.joined.iter().any(|j| j.b == l.b)) {
+            let times = |n: usize, to: usize, moved: bool| -> Vec<Option<f64>> {
+                let pieces: Vec<&[Event]> = self.logs[n].events.chunks(8192).collect();
+                parallel(&pieces, threads, |p| p.iter().map(|e| self.step(n, to, e.t).map(|u| if moved { u.0 } else { e.t })).collect::<Vec<_>>()).concat()
+            };
+            let (ta, tb) = (times(l.a, l.b, false), times(l.b, l.a, true));
+            let slack = l.segments.iter().map(|s| self.error(s) + s.late.iter().map(|x| x.shift.abs()).fold(0.0, f64::max)).fold(0.0, f64::max);
+            let (sa, sb) = partners(&self.index[l.a], &self.index[l.b], &ta, &tb, slack, threads);
+            for (n, o, t, u, seen) in [(l.a, l.b, &ta, &tb, &sa), (l.b, l.a, &tb, &ta, &sb)] {
+                partner[n].iter_mut().zip(seen).for_each(|(x, y)| *x |= y);
+                let k = kinds[n].get_or_insert_with(|| self.kinds(n, threads));
+                found.extend(unseen(t, u, seen, k).into_iter().map(|r| (n, o, r)));
+            }
+        }
+        let mut out: Vec<Row> = found.into_iter().filter_map(|(n, o, (kind, lines, total, seen))| {
+            // another log may have seen what this one did not
+            let mut left: Vec<u32> = lines.iter().filter(|&&i| !partner[n][i as usize]).map(|&i| self.logs[n].events[i as usize].line).collect();
+            left.sort_unstable();
+            (2 * left.len() > lines.len()).then_some(Row { log: n, by: o, kind, lines: left, total, seen })
+        }).collect();
+        let name = |n: usize| &self.logs[n].name;
+        out.sort_by(|x, y| y.lines.len().cmp(&x.lines.len()).then_with(|| name(x.log).cmp(name(y.log))).then_with(|| name(x.by).cmp(name(y.by)))
+            .then_with(|| x.kind.cmp(&y.kind)).then_with(|| x.lines.cmp(&y.lines)));
+        (out, partner)
+    }
+
+    fn kinds(&self, n: usize, threads: usize) -> Kinds<'_> {
+        let mut k = Kinds::new(&self.logs[n].events, &self.index[n]);
+        k.prepare((0..self.logs[n].events.len() as u32).collect(), threads);
+        k
+    }
+
+    fn find_odd(&self, threads: usize) -> Vec<Odd> {
+        let mut found = Vec::new();
+        let alone = parallel(&(0..self.logs.len()).collect::<Vec<_>>(), threads, |&n| without_partner(&self.logs[n].events, &self.partner[n], &mut self.kinds(n, 1)));
+        let rare = |n: usize, h: u64| self.index[n].count(h) < 20.max(self.logs[n].events.len() / 50);
         for l in &self.links {
             if self.joined.iter().any(|j| j.b == l.b) {
                 continue;
             }
             let mut same: Vec<(u32, u32, u64)> = self.index[l.a].once(&self.index[l.b]).into_iter().map(|(h, i, j)| (i, j, h)).collect();
             same.sort_unstable();
-            for g in same.chunk_by(|x, y| (x.0, x.1) == (y.0, y.1)).filter(|g| g.len() >= 2) {
+            for g in same.chunk_by(|x, y| (x.0, x.1) == (y.0, y.1)) {
                 let (x, y) = (self.logs[l.a].events[g[0].0 as usize], self.logs[l.b].events[g[0].1 as usize]);
+                let strong = g.len() >= 2;
+                let mut more = Vec::new();
+                if !strong {
+                    if !alone[l.a].contains(&x.line) || !alone[l.b].contains(&y.line) {
+                        continue;
+                    }
+                    more = x.words.iter().filter(|w| w.hash != g[0].2 && y.words.iter().any(|v| v.hash == w.hash) && rare(l.a, w.hash) && rare(l.b, w.hash))
+                        .map(|w| w.text(&x)).collect();
+                    if more.is_empty() {
+                        continue;
+                    }
+                    more.sort();
+                }
                 let (Some(p), Some(q)) = (self.corrected(l.a, x.t), self.corrected(l.b, y.t)) else { continue };
                 if (p.0 - q.0).abs() > (10.0 * (p.1 + q.1)).max(60.0) {
                     let mut words: Vec<String> = x.words.iter().filter(|w| g.iter().any(|s| s.2 == w.hash)).map(|w| w.text(&x)).collect();
                     words.sort();
-                    found.push(Odd { a: (l.a, x), b: (l.b, y), words, gap: q.0 - p.0 });
+                    words.extend(more);
+                    found.push(Odd { a: (l.a, x), b: (l.b, y), words, gap: q.0 - p.0, strong });
                 }
             }
         }
